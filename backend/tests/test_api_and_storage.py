@@ -168,7 +168,7 @@ def test_upload_rollback_on_storage_and_embedding_failure(client, monkeypatch):
     )
 
     res = client.post(
-        "/api/documents/upload",
+        "/api/documents/upload?async_index=false",
         headers=headers,
         files={"file": ("paper.pdf", pdf_bytes, "application/pdf")},
     )
@@ -266,8 +266,13 @@ def test_upload_content_isolation_and_deletion(client, monkeypatch):
     doc2 = res2.json()["document"]
     assert doc1["id"] != doc2["id"]
     assert doc1["file_path"] != doc2["file_path"]
-    assert doc1["processing_status"] == "ready"
+    assert doc1["processing_status"] == "processing"
     assert doc1["total_pages"] == 2
+    # Background task finishes before TestClient returns; metadata endpoint reflects ready state
+    refreshed = client.get(f"/api/documents/{doc1['id']}", headers=headers)
+    assert refreshed.status_code == 200
+    assert refreshed.json()["processing_status"] == "ready"
+    assert doc1["id"] in chunks_store
 
     # Owner can stream original PDF & get signed URL & highlights
     content_res = client.get(f"/api/documents/{doc1['id']}/content", headers=headers)
@@ -521,7 +526,7 @@ def test_gemini_rate_limit_and_unavailable_errors_are_clean(client, monkeypatch)
     )
 
     res = client.post(
-        "/api/documents/upload",
+        "/api/documents/upload?async_index=false",
         headers={"Authorization": "Bearer test-token"},
         files={"file": ("paper.pdf", make_sample_pdf(), "application/pdf")},
     )
@@ -594,4 +599,131 @@ def test_task_scoped_gemini_api_keys_and_fallback(monkeypatch):
     assert analysis_client.api_key == "analysis-key"
     assert review_client is reader_client
     assert created_keys == ["embed-key", "chat-key", "default-key", "analysis-key"]
+
+
+def test_async_background_indexing_failure_and_reindex_recovery(client, monkeypatch):
+    from app.services.ai_errors import GeminiAPIError
+
+    pdf_bytes = make_sample_pdf()
+    storage_store = {}
+    docs_store = {}
+    chunks_store = {}
+    should_fail = {"value": True}
+
+    monkeypatch.setattr(doc_router, "get_current_user", lambda _cred: {"id": "user-1"})
+
+    async def mock_upload(file_bytes, storage_path, user_token, bucket=None):
+        storage_store[(bucket, storage_path)] = file_bytes
+
+    async def mock_download(storage_path, user_token, bucket=None):
+        return storage_store[(bucket, storage_path)]
+
+    async def mock_embeddings(texts):
+        if should_fail["value"]:
+            raise GeminiAPIError(
+                "Gemini embedding rate limit reached.",
+                status_code=429,
+                error_type="embedding_quota",
+            )
+        return [[0.2] * 384 for _ in texts]
+
+    def mock_create_doc(**kw):
+        doc = {
+            "id": kw["document_id"],
+            "user_id": kw["user_id"],
+            "filename": kw["filename"],
+            "storage_bucket": kw["storage_bucket"],
+            "file_path": kw["file_path"],
+            "file_size": kw["file_size"],
+            "mime_type": kw["mime_type"],
+            "processing_status": kw["processing_status"],
+            "total_pages": kw["total_pages"],
+            "processing_error": None,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
+        docs_store[doc["id"]] = doc
+        return doc
+
+    def mock_update_status(document_id, user_id, processing_status, total_pages=None, processing_error=None):
+        doc = docs_store[document_id]
+        doc["processing_status"] = processing_status
+        doc["processing_error"] = processing_error
+        return doc
+
+    monkeypatch.setattr(StorageService, "upload_pdf", mock_upload)
+    monkeypatch.setattr(StorageService, "download_pdf", mock_download)
+    monkeypatch.setattr(EmbeddingService, "get_embeddings", mock_embeddings)
+    monkeypatch.setattr(db, "create_document", mock_create_doc)
+    monkeypatch.setattr(db, "update_document_status", mock_update_status)
+    monkeypatch.setattr(db, "get_document", lambda did, uid: docs_store.get(did))
+    monkeypatch.setattr(db, "insert_document_chunks", lambda document_id, chunks, embeddings: chunks_store.__setitem__(document_id, chunks))
+
+    headers = {"Authorization": "Bearer test-token"}
+    res = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files={"file": ("paper.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert res.status_code == 201
+    doc_id = res.json()["document"]["id"]
+    assert res.json()["document"]["processing_status"] == "processing"
+
+    # Background task hit 429 -> document kept in storage & DB marked failed with message
+    failed_doc = client.get(f"/api/documents/{doc_id}", headers=headers).json()
+    assert failed_doc["processing_status"] == "failed"
+    assert "rate limit" in failed_doc["processing_error"].lower()
+    assert len(storage_store) == 1
+
+    # Retry succeeds once quota clears
+    should_fail["value"] = False
+    retry_res = client.post(f"/api/documents/{doc_id}/reindex", headers=headers)
+    assert retry_res.status_code == 200
+    ready_doc = client.get(f"/api/documents/{doc_id}", headers=headers).json()
+    assert ready_doc["processing_status"] == "ready"
+    assert ready_doc["processing_error"] is None
+    assert doc_id in chunks_store
+
+
+def test_embedding_rate_limit_retry_delay_and_batching(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app.services.embeddings import extract_retry_delay_seconds
+
+    assert extract_retry_delay_seconds(RuntimeError("Please retry in 14.2s.")) == 15.2
+    assert extract_retry_delay_seconds(RuntimeError('"retryDelay": "40s"')) == 41.0
+    assert extract_retry_delay_seconds(RuntimeError("no delay hint")) is None
+
+    # Verify character & count-bounded batching
+    monkeypatch.setattr(EmbeddingService, "_BATCH_SIZE", 3)
+    monkeypatch.setattr(EmbeddingService, "_MAX_BATCH_CHARS", 10)
+    batches = EmbeddingService._iter_batches(["aaaa", "bbbb", "cccc", "d", "e"])
+    assert batches == [["aaaa", "bbbb"], ["cccc", "d", "e"]]
+
+    # Verify async 429 retry recovers on second attempt with server retry hint
+    calls = {"count": 0}
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    class FakeAioModels:
+        async def embed_content(self, model, contents, config):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED. Please retry in 3.0s.")
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=[0.1] * 384) for _ in contents]
+            )
+
+    fake_client = SimpleNamespace(aio=SimpleNamespace(models=FakeAioModels()))
+    monkeypatch.setattr(EmbeddingService, "_get_client", classmethod(lambda cls: fake_client))
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    result = asyncio.run(
+        EmbeddingService.get_embeddings(["a", "b", "c"], background=True, inter_batch_delay=0.5)
+    )
+    assert len(result) == 3
+    assert calls["count"] == 2
+    assert sleeps == [4.0]
 

@@ -15,6 +15,7 @@ import {
   MessageSquare,
   Pencil,
   Plus,
+  RefreshCw,
   Settings,
   Square,
   Trash2,
@@ -48,6 +49,7 @@ interface SidebarProps {
   onClearDocScope: () => void;
   onOpenDocument: (doc: DocumentMeta) => void;
   onDeleteDocument: (docId: string) => Promise<void>;
+  onReindexDocument?: (docId: string) => Promise<void>;
   onUploadFile: (file: File) => Promise<void>;
 
   collections: Collection[];
@@ -107,6 +109,7 @@ export function Sidebar({
   onClearDocScope,
   onOpenDocument,
   onDeleteDocument,
+  onReindexDocument,
   onUploadFile,
   collections = [],
   activeCollectionId,
@@ -705,18 +708,43 @@ export function Sidebar({
                             <span>{relativeDate(doc.created_at)}</span>
                           </div>
                           {status !== "ready" && (
-                            <span
-                              className={`inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                                status === "failed"
-                                  ? "bg-red-100 dark:bg-red-950/50 text-red-700 dark:text-red-400"
-                                  : "bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300"
-                              }`}
-                            >
-                              {status === "processing" && (
-                                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                            <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                              <span
+                                title={doc.processing_error || undefined}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                  status === "failed"
+                                    ? "bg-red-100 dark:bg-red-950/50 text-red-700 dark:text-red-400"
+                                    : "bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300"
+                                }`}
+                              >
+                                {status === "processing" && (
+                                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                )}
+                                {status === "processing" ? "Indexing..." : status}
+                              </span>
+                              {status === "failed" && onReindexDocument && (
+                                <span
+                                  role="button"
+                                  tabIndex={0}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onReindexDocument(doc.id);
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" || e.key === " ") {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      onReindexDocument(doc.id);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-red-300 dark:border-red-800 bg-white dark:bg-zinc-900 text-red-700 dark:text-red-300 text-[10px] font-medium hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                                  title={doc.processing_error || "Retry indexing"}
+                                >
+                                  <RefreshCw className="w-2.5 h-2.5" />
+                                  Retry
+                                </span>
                               )}
-                              {status}
-                            </span>
+                            </div>
                           )}
                         </button>
 

@@ -2,7 +2,16 @@ import os
 import re
 import uuid
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
 from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
@@ -191,15 +200,69 @@ def _format_citation(doc: Dict[str, Any], fmt: str) -> str:
     return f"{authors_str} ({year}). {title}.{suffix}{doi_part}".strip()
 
 
+_ACTIVE_INDEXING_DOCS: set[str] = set()
+
+
+async def _run_background_indexing(
+    document_id: str,
+    user_id: str,
+    chunks: List[Dict[str, Any]],
+    total_pages: int,
+) -> None:
+    """
+    Embeds document chunks asynchronously using TPM-safe pacing and updates the
+    document status to 'ready' or 'failed' without deleting the uploaded PDF.
+    """
+    _ACTIVE_INDEXING_DOCS.add(document_id)
+    try:
+        chunk_texts = [c["content"] for c in chunks]
+        embeddings = await EmbeddingService.get_embeddings_background(chunk_texts)
+        db.insert_document_chunks(
+            document_id=document_id,
+            chunks=chunks,
+            embeddings=embeddings,
+        )
+        db.update_document_status(
+            document_id=document_id,
+            user_id=user_id,
+            processing_status="ready",
+            total_pages=total_pages,
+            processing_error=None,
+        )
+    except GeminiAPIError as e:
+        db.update_document_status(
+            document_id=document_id,
+            user_id=user_id,
+            processing_status="failed",
+            total_pages=total_pages,
+            processing_error=str(e),
+        )
+    except Exception as e:
+        db.update_document_status(
+            document_id=document_id,
+            user_id=user_id,
+            processing_status="failed",
+            total_pages=total_pages,
+            processing_error=f"Failed to index document embeddings: {str(e)}",
+        )
+    finally:
+        _ACTIVE_INDEXING_DOCS.discard(document_id)
+
+
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
 async def upload_document(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    async_index: bool = Query(
+        default=True,
+        description="Index embeddings asynchronously in the background (recommended for free-tier rate limits).",
+    ),
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ):
     """
     Validates a PDF document, stores the original file in private Supabase Storage,
-    extracts text, sections, basic metadata, & chunks via PyMuPDF, generates embeddings,
-    and persists metadata. Rolls back storage/database state cleanly on any failure.
+    extracts text, sections, basic metadata, & chunks via PyMuPDF, and schedules
+    asynchronous background embedding (or runs inline when async_index=false).
     """
     user = get_current_user(credentials)
     token = credentials.credentials
@@ -271,9 +334,24 @@ async def upload_document(
             detail=f"Failed to save document metadata: {str(e)}",
         )
 
+    if async_index:
+        background_tasks.add_task(
+            _run_background_indexing,
+            document_id=doc["id"],
+            user_id=user["id"],
+            chunks=chunks,
+            total_pages=total_pages,
+        )
+        return {
+            "message": "Document uploaded. Indexing embeddings in the background.",
+            "document": doc,
+            "chunks_count": len(chunks),
+            "storage_uploaded": True,
+        }
+
     try:
         chunk_texts = [c["content"] for c in chunks]
-        embeddings = await EmbeddingService.get_embeddings(chunk_texts)
+        embeddings = await EmbeddingService.get_embeddings_background(chunk_texts)
         db.insert_document_chunks(
             document_id=doc["id"],
             chunks=chunks,
@@ -313,6 +391,64 @@ async def upload_document(
         "document": final_doc,
         "chunks_count": len(chunks),
         "storage_uploaded": True,
+    }
+
+
+@router.post("/{document_id}/reindex")
+async def reindex_document(
+    document_id: str,
+    background_tasks: BackgroundTasks,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+):
+    """
+    Retries asynchronous chunk embedding for a document whose background indexing
+    failed or was interrupted by free-tier rate limits.
+    """
+    user = get_current_user(credentials)
+    token = credentials.credentials
+    doc = _require_owned_document(document_id, user["id"])
+
+    if document_id in _ACTIVE_INDEXING_DOCS:
+        return {
+            "message": "Document indexing is already in progress.",
+            "document": doc,
+        }
+
+    pdf_bytes = await _download_doc_bytes(doc, token)
+    try:
+        extracted = PDFProcessor.extract_document_data(pdf_bytes)
+        chunks = extracted["chunks"]
+        total_pages = extracted["total_pages"]
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Failed to parse stored PDF: {str(e)}",
+        )
+
+    if not chunks:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No readable text found in the PDF.",
+        )
+
+    updated = db.update_document_status(
+        document_id=document_id,
+        user_id=user["id"],
+        processing_status="processing",
+        total_pages=total_pages,
+        processing_error=None,
+    )
+    background_tasks.add_task(
+        _run_background_indexing,
+        document_id=document_id,
+        user_id=user["id"],
+        chunks=chunks,
+        total_pages=total_pages,
+    )
+    return {
+        "message": "Re-indexing started in the background.",
+        "document": updated or doc,
+        "chunks_count": len(chunks),
     }
 
 

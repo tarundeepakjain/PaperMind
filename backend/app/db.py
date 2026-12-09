@@ -261,6 +261,10 @@ def insert_document_chunks(
 
     with DatabaseConnection() as conn:
         with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM public.document_chunks WHERE document_id = %s;",
+                (document_id,),
+            )
             args_list = []
             for idx, chunk in enumerate(chunks):
                 args_list.append(

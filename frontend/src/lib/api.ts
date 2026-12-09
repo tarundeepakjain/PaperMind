@@ -196,6 +196,18 @@ export async function deleteDocument(documentId: string): Promise<void> {
   if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
 }
 
+export async function reindexDocument(documentId: string): Promise<{
+  message: string;
+  document: DocumentMeta;
+  chunks_count?: number;
+}> {
+  const res = await apiFetch(`/api/documents/${documentId}/reindex`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
+  return res.json();
+}
+
 export async function fetchDocumentPdfBytes(
   documentId: string
 ): Promise<ArrayBuffer> {

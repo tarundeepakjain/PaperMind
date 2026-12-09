@@ -17,6 +17,7 @@ import {
   fetchDocuments,
   fetchMessages,
   fetchSupportedModels,
+  reindexDocument,
   removeDocumentFromCollection,
   renameChat,
   sendChatMessage,
@@ -252,6 +253,18 @@ export default function DashboardPage() {
     refreshCollectionsAndProgress,
   ]);
 
+  // Poll documents while any document is indexing asynchronously in the background
+  const hasProcessingDocs = documents.some(
+    (d) => d.processing_status === "processing" || d.processing_status === "uploading"
+  );
+  useEffect(() => {
+    if (!hasProcessingDocs) return;
+    const timer = window.setInterval(() => {
+      refreshDocuments();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [hasProcessingDocs, refreshDocuments]);
+
   // Load messages when active conversation changes
   useEffect(() => {
     let active = true;
@@ -392,7 +405,9 @@ export default function DashboardPage() {
         setUploadStage(stage);
       });
       setUploadSuccess(
-        `Stored "${file.name}" (${res.chunks_count} chunks indexed).`
+        res.document.processing_status === "processing"
+          ? `Uploaded "${file.name}" — indexing ${res.chunks_count} chunks in the background.`
+          : `Stored "${file.name}" (${res.chunks_count} chunks indexed).`
       );
       await refreshDocuments();
       setTimeout(() => setUploadSuccess(""), 5000);
@@ -421,6 +436,18 @@ export default function DashboardPage() {
     } catch (err: unknown) {
       setUploadError(
         err instanceof Error ? err.message : "Failed to delete document."
+      );
+    }
+  };
+
+  const handleReindexDocument = async (docId: string) => {
+    setUploadError("");
+    try {
+      await reindexDocument(docId);
+      await refreshDocuments();
+    } catch (err: unknown) {
+      setUploadError(
+        err instanceof Error ? err.message : "Failed to retry indexing."
       );
     }
   };
@@ -617,6 +644,7 @@ export default function DashboardPage() {
           onClearDocScope={() => setSelectedDocIds([])}
           onOpenDocument={handleOpenDocument}
           onDeleteDocument={handleDeleteDocument}
+          onReindexDocument={handleReindexDocument}
           onUploadFile={handleUploadFile}
           collections={collections}
           activeCollectionId={activeCollectionId}
